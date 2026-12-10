@@ -102,6 +102,17 @@ async function initDb() {
   // Older databases created before the `tz` column existed won't get it from
   // CREATE TABLE IF NOT EXISTS, so add it explicitly if missing.
   await pool.query(`ALTER TABLE entries ADD COLUMN IF NOT EXISTS tz TEXT;`);
+  // "Apply timezone" admin tool: original naive values are kept here so a
+  // conversion can be undone; tz_batch groups the rows one run changed;
+  // tz_assumed records which zone the naive wall-clock time was read as
+  // (kept separate from `tz`, which is only ever the browser-reported zone).
+  await pool.query(`
+    ALTER TABLE entries ADD COLUMN IF NOT EXISTS start_naive TEXT;
+    ALTER TABLE entries ADD COLUMN IF NOT EXISTS end_naive   TEXT;
+    ALTER TABLE entries ADD COLUMN IF NOT EXISTS tz_assumed  TEXT;
+    ALTER TABLE entries ADD COLUMN IF NOT EXISTS tz_batch    TEXT;
+    CREATE INDEX IF NOT EXISTS idx_entries_tz_batch ON entries(tz_batch);
+  `);
   console.log("✅  Database schema ready.");
 }
 
@@ -212,7 +223,13 @@ app.use((err, req, res, next) => {
 });
 app.use(passport.initialize());
 app.use(passport.session());
-app.use(express.static(path.join(__dirname, "..", "public")));
+// Always revalidate HTML so browsers never run a stale copy of the admin page
+// (a cached old importer is what sends "05:NaN:00" times).
+app.use(express.static(path.join(__dirname, "..", "public"), {
+  setHeaders: (res, filePath) => {
+    if (filePath.endsWith(".html")) res.setHeader("Cache-Control", "no-cache, must-revalidate");
+  },
+}));
 
 // ── Middleware ────────────────────────────────────────────────────────────────
 function requireAuth(req, res, next) {
@@ -369,15 +386,30 @@ const fmtShort = s => { const h=Math.floor(s/3600),m=Math.floor((s%3600)/60); re
 const PACIFIC_TZ = "America/Los_Angeles";
 const hasTZInfo  = v => typeof v === "string" && /(Z|[+-]\d{2}:?\d{2})$/.test(v.trim());
 
+// PERFORMANCE: building an Intl.DateTimeFormat is expensive (~30–1000µs), and
+// toLocale*String(..., options) builds a fresh one on every call. With
+// 100k+ timezone-aware rows that froze the server for minutes. These reuse
+// one formatter per (format, zone) — same options, so output is identical.
+// Only the timezone-aware branches use them; naive branches are untouched.
+const _dtfCache = new Map();
+function cachedDTF(kind, tz, options) {
+  const key = kind + "|" + tz;
+  let f = _dtfCache.get(key);
+  if (!f) { f = new Intl.DateTimeFormat("en-US", { ...options, timeZone: tz }); _dtfCache.set(key, f); }
+  return f;
+}
+// .format() throws on an invalid Date where toLocale*String returned
+// "Invalid Date" — keep the old behavior.
+const fmtWith = (f, d) => { const dt = new Date(d); return isNaN(dt) ? "Invalid Date" : f.format(dt); };
+
 // `tz` is only consulted for timezone-aware values; naive values always
 // fall back to the original string-parsing behavior so nothing about
 // previously-saved entries changes.
 const fmtTime = (d, tz) => {
   if (hasTZInfo(d)) {
-    return new Date(d).toLocaleTimeString("en-US", {
+    return fmtWith(cachedDTF("time", tz || PACIFIC_TZ, {
       hour12: true, hour: "numeric", minute: "2-digit",
-      timeZone: tz || PACIFIC_TZ,
-    });
+    }), d);
   }
   const t = String(d).split("T")[1] || "";
   const [h, m] = t.split(":");
@@ -388,9 +420,9 @@ const fmtTime = (d, tz) => {
 };
 const fmtDate = (d, tz) => {
   if (hasTZInfo(d)) {
-    return new Date(d).toLocaleDateString("en-US", {
-      weekday: "long", month: "short", day: "numeric", timeZone: tz || PACIFIC_TZ,
-    });
+    return fmtWith(cachedDTF("dateLong", tz || PACIFIC_TZ, {
+      weekday: "long", month: "short", day: "numeric",
+    }), d);
   }
   const dateStr = String(d).split("T")[0]; // "2024-05-01"
   const [y, mo, day] = dateStr.split("-").map(Number);
@@ -399,7 +431,7 @@ const fmtDate = (d, tz) => {
 };
 const fmtDateShort = (d, tz) => {
   if (hasTZInfo(d)) {
-    return new Date(d).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: tz || PACIFIC_TZ });
+    return fmtWith(cachedDTF("dateShort", tz || PACIFIC_TZ, { month: "short", day: "numeric" }), d);
   }
   const dateStr = String(d).split("T")[0];
   const [y, mo, day] = dateStr.split("-").map(Number);
@@ -416,20 +448,34 @@ const fmtDateShort = (d, tz) => {
 // for a given `tz`, so list order always matches the printed order.
 function displaySortKey(v, tz) {
   if (hasTZInfo(v)) {
-    const parts = new Intl.DateTimeFormat("en-US", {
-      timeZone: tz || PACIFIC_TZ, hourCycle: "h23",
+    const parts = cachedDTF("sortKey", tz || PACIFIC_TZ, {
+      hourCycle: "h23",
       year: "numeric", month: "2-digit", day: "2-digit",
       hour: "2-digit", minute: "2-digit", second: "2-digit",
     }).formatToParts(new Date(v));
     const get = t => parts.find(p => p.type === t).value;
     return Date.UTC(+get("year"), +get("month") - 1, +get("day"), +get("hour"), +get("minute"), +get("second"));
   }
-  const m = String(v).match(/(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})/);
+  // Seconds are optional; if the time part is malformed (e.g. legacy
+  // "05:NaN:00" rows) still sort by the date / hour we *can* read rather
+  // than collapsing to 0 and landing in arbitrary order.
+  const m = String(v).match(/(\d{4})-(\d{2})-(\d{2})(?:T(\d{1,2})(?::(\d{2}))?(?::(\d{2}))?)?/);
   if (!m) return 0;
-  const [, y, mo, day, h, mi, s] = m.map(Number);
+  const [, y, mo, day, h, mi, s] = m.map(x => (x === undefined ? 0 : Number(x)));
   return Date.UTC(y, mo - 1, day, h, mi, s);
 }
-const byDisplayTimeDesc = (tz) => (a, b) => displaySortKey(b.start, tz) - displaySortKey(a.start, tz);
+// Tie-break on created/id so equal keys always come back in the same order
+// (otherwise Postgres row order — which changes between queries — leaks through).
+// Each row's key is computed once per sort (memoized by start value) instead
+// of on every comparison — same keys, same order, ~log2(n)× fewer calls.
+const byDisplayTimeDesc = (tz) => {
+  const memo = new Map();
+  const key = v => { let k = memo.get(v); if (k === undefined) { k = displaySortKey(v, tz); memo.set(v, k); } return k; };
+  return (a, b) =>
+    (key(b.start) - key(a.start)) ||
+    ((Number(b.created) || 0) - (Number(a.created) || 0)) ||
+    String(a.id).localeCompare(String(b.id));
+};
 
 // ── Entries: list ─────────────────────────────────────────────────────────────
 app.get("/api/entries/list", requireAuth, async (req, res) => {
@@ -618,6 +664,15 @@ app.patch("/api/entries/:id", requireAuth, async (req, res) => {
         req.user.id,
       ]
     );
+
+    // If the student changed the times of a log that the "Apply timezone" tool
+    // converted, drop its undo backup so an undo can't overwrite their edit.
+    if ((start !== undefined && start !== e.start) || (end !== undefined && end !== e.end)) {
+      await pool.query(
+        "UPDATE entries SET start_naive = NULL, end_naive = NULL, tz_batch = NULL WHERE id = $1",
+        [req.params.id]
+      );
+    }
 
     const { rows } = await pool.query("SELECT * FROM entries WHERE id = $1", [req.params.id]);
     res.json(parseEntry(rows[0]));
@@ -943,7 +998,8 @@ app.get("/api/admin/entries/feed", requireAdmin, async (req, res) => {
     const { rows: allRows } = await pool.query(
       `SELECT e.*, u.name AS user_name, u.email AS user_email, u.photo AS user_photo
        FROM entries e LEFT JOIN users u ON u.id = e.uid
-       ${whereSql}`,
+       ${whereSql}
+       ORDER BY e.start DESC, e.id`,
       params
     );
     let allEntries = allRows.map(parseEntry);
@@ -977,6 +1033,8 @@ app.get("/api/admin/entries/feed", requireAdmin, async (req, res) => {
       avatarColor:       avatarColor(e.user_email || e.uid),
       initials:          avatarInitials(e.user_name || e.user_email),
       photo:             e.user_photo || null,
+      hasTimezone:       !!e.tz || hasTZInfo(e.start) || hasTZInfo(e.end),
+      tz:                e.tz || e.tz_assumed || null,
     }));
 
     res.json({
@@ -1039,8 +1097,8 @@ app.get("/api/admin/export", requireAdmin, async (req, res) => {
 
     const toDate = iso => {
       if (hasTZInfo(iso)) {
-        const parts = new Intl.DateTimeFormat("en-US", {
-          timeZone: PACIFIC_TZ, year: "numeric", month: "2-digit", day: "2-digit",
+        const parts = cachedDTF("ymd", PACIFIC_TZ, {
+          year: "numeric", month: "2-digit", day: "2-digit",
         }).formatToParts(new Date(iso));
         const get = t => parts.find(p => p.type === t).value;
         return `${get("month")}/${get("day")}/${get("year")}`;
@@ -1049,7 +1107,7 @@ app.get("/api/admin/export", requireAdmin, async (req, res) => {
       return `${String(d.getMonth()+1).padStart(2,"0")}/${String(d.getDate()).padStart(2,"0")}/${d.getFullYear()}`;
     };
     const toTime = iso => hasTZInfo(iso)
-      ? new Date(iso).toLocaleTimeString("en-US",{hour12:true,hour:"numeric",minute:"2-digit",timeZone:PACIFIC_TZ})
+      ? fmtWith(cachedDTF("time", PACIFIC_TZ, {hour12:true,hour:"numeric",minute:"2-digit"}), iso)
       : new Date(iso).toLocaleTimeString("en-US",{hour12:true,hour:"numeric",minute:"2-digit"});
     const toDuration = secs => { const h=Math.floor(secs/3600),m=Math.floor((secs%3600)/60),s=secs%60; return `${h}:${String(m).padStart(2,"0")}:${String(s).padStart(2,"0")}`; };
     const escape     = v => `"${String(v??"").replace(/"/g,'""')}"`;
@@ -1094,8 +1152,12 @@ app.post("/api/admin/import", requireAdmin, async (req, res) => {
     await client.query("BEGIN");
 
     // Load existing (uid, start) keys to detect duplicates
-    const { rows: existingRows } = await client.query("SELECT uid, start FROM entries");
+    const { rows: existingRows } = await client.query("SELECT uid, start, start_naive FROM entries");
     const existingKeys = new Set(existingRows.map(r => `${r.uid}|${r.start}`));
+    // Rows converted by "Apply timezone" keep their original naive start in
+    // start_naive — count that too, so re-importing the same CSV still
+    // recognises them as duplicates.
+    for (const r of existingRows) if (r.start_naive) existingKeys.add(`${r.uid}|${r.start_naive}`);
 
     // User cache
     const userCache = {};
@@ -1116,17 +1178,42 @@ app.post("/api/admin/import", requireAdmin, async (req, res) => {
     };
 
     let inserted = 0, skipped = 0;
+    const skipReasons = { missingFields: 0, badTime: 0, noUser: 0, duplicate: 0 };
+    const badTimeSamples = [];
     const affectedUsers = new Set();
 
-    for (const r of entries) {
-      if (!r.email || !r.startDate) { skipped++; continue; }
-      const user = await getOrCreateUser(r.user, r.email);
-      if (!user) { skipped++; continue; }
+    // Normalise "5:30 PM" / "05:30" / "17:30:00" → "HH:MM:SS". Returns null
+    // for anything unparseable (e.g. "05:NaN:00" from an old cached admin page)
+    // so it can never be written into the table.
+    const normTime = v => {
+      if (v === undefined || v === null || v === "") return "00:00:00";
+      const m = String(v).trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?\s*(?:([AaPp])\.?[Mm]?\.?)?$/);
+      if (!m) return null;
+      let h = +m[1]; const mi = +m[2], s = +(m[3] || 0);
+      const ap = m[4] && m[4].toUpperCase();
+      if (ap === "P" && h !== 12) h += 12;
+      if (ap === "A" && h === 12) h = 0;
+      if (h > 23 || mi > 59 || s > 59) return null;
+      const p = n => String(n).padStart(2, "0");
+      return `${p(h)}:${p(mi)}:${p(s)}`;
+    };
 
-      const startISO = `${r.startDate}T${r.startTime || "00:00:00"}`;
-      const endISO   = `${r.endDate}T${r.endTime   || "00:00:00"}`;
+    for (const r of entries) {
+      if (!r.email || !r.startDate) { skipped++; skipReasons.missingFields++; continue; }
+      const startTime = normTime(r.startTime);
+      const endTime   = normTime(r.endTime);
+      if (!startTime || !endTime) {
+        skipped++; skipReasons.badTime++;
+        if (badTimeSamples.length < 5) badTimeSamples.push(`${r.startTime} / ${r.endTime}`);
+        continue;
+      }
+      const user = await getOrCreateUser(r.user, r.email);
+      if (!user) { skipped++; skipReasons.noUser++; continue; }
+
+      const startISO = `${r.startDate}T${startTime}`;
+      const endISO   = `${r.endDate}T${endTime}`;
       const key = `${user.id}|${startISO}`;
-      if (existingKeys.has(key)) { skipped++; continue; }
+      if (existingKeys.has(key)) { skipped++; skipReasons.duplicate++; continue; }
 
       const durationSecs = Math.round((parseFloat(r.durationDecimal) || 0) * 3600);
       const projectId    = r.project ? (projByName[r.project.toLowerCase()] || null) : null;
@@ -1144,7 +1231,8 @@ app.post("/api/admin/import", requireAdmin, async (req, res) => {
     }
 
     await client.query("COMMIT");
-    res.json({ inserted, skipped, users: affectedUsers.size });
+    if (skipReasons.badTime) console.warn("Import: rejected unparseable times, e.g.", badTimeSamples);
+    res.json({ inserted, skipped, skipReasons, badTimeSamples, users: affectedUsers.size });
   } catch (err) {
     await client.query("ROLLBACK");
     console.error("Import error:", err);
@@ -1163,6 +1251,54 @@ app.delete("/api/admin/entries/all", requireAdmin, async (req, res) => {
     res.status(500).json({ error: "Database error" });
   }
 });
+// ── Admin: delete entries on selected dates ──────────────────────────────────
+// Matches rows with the SAME logic the entries feed uses to display them
+// (boundsFromDates for a cheap SQL pre-filter, then matchesDates for the exact
+// per-day match), so exactly the entries shown for those dates are deleted —
+// including legacy naive-timestamp rows. Honors the project/search filters too.
+// { dryRun: true } only returns the count, for the confirmation prompt.
+app.post("/api/admin/entries/delete-dates", requireAdmin, async (req, res) => {
+  const { dates = "", project = "", search = "", dryRun = false } = req.body || {};
+  const datesSet = parseDatesParam(Array.isArray(dates) ? dates.join(",") : dates);
+  if (!datesSet) return res.status(400).json({ error: "No dates selected" });
+  if (![...datesSet].every(d => /^\d{4}-\d{2}-\d{2}$/.test(d)))
+    return res.status(400).json({ error: "Invalid date" });
+
+  const client = await pool.connect();
+  try {
+    const where = [], params = [];
+    const { lo, hi } = boundsFromDates(datesSet);
+    if (lo) { params.push(lo.toISOString()); where.push(`e.start >= $${params.length}`); }
+    if (hi) { params.push(hi.toISOString()); where.push(`e.start <= $${params.length}`); }
+    if (project) { params.push(project); where.push(`e.project_id = $${params.length}`); }
+    if (search)  { params.push(`%${String(search).toLowerCase()}%`); where.push(`(LOWER(u.name) LIKE $${params.length} OR LOWER(u.email) LIKE $${params.length})`); }
+
+    await client.query("BEGIN");
+    const { rows } = await client.query(
+      `SELECT e.id, e.start FROM entries e LEFT JOIN users u ON u.id = e.uid
+       ${where.length ? `WHERE ${where.join(" AND ")}` : ""}`,
+      params
+    );
+    const ids = rows.filter(r => matchesDates(r.start, datesSet)).map(r => r.id);
+
+    if (dryRun) { await client.query("ROLLBACK"); return res.json({ count: ids.length }); }
+
+    let deleted = 0;
+    for (let i = 0; i < ids.length; i += 5000) {
+      const r = await client.query("DELETE FROM entries WHERE id = ANY($1::text[])", [ids.slice(i, i + 5000)]);
+      deleted += r.rowCount;
+    }
+    await client.query("COMMIT");
+    res.json({ deleted });
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    console.error(err);
+    res.status(500).json({ error: "Database error" });
+  } finally {
+    client.release();
+  }
+});
+
 // ── Admin: change password ────────────────────────────────────────────────────
 app.post("/api/admin/change-password", requireAdmin, async (req, res) => {
   const { currentPassword, newPassword } = req.body;
@@ -1223,12 +1359,29 @@ function periodEnd(period, date) {
 
 // ── Multi-day filtering (calendar lets the admin highlight several,
 // possibly non-contiguous, days at once) ───────────────────────────────────
-// `dates` is a comma-separated list of "YYYY-MM-DD" strings. When present it
-// takes priority over the single date/period range above.
+// `dates` is a comma-separated list of "YYYY-MM-DD" strings and/or inclusive
+// "YYYY-MM-DD..YYYY-MM-DD" ranges (the admin page compresses consecutive days
+// into ranges so a multi-year selection still fits in a URL). Ranges are
+// expanded here into the same Set of day strings as before, so everything
+// downstream (matchesDates etc.) is unchanged. When present it takes priority
+// over the single date/period range above.
+const MAX_DATES_EXPANDED = 20000; // ~55 years — guards against absurd ranges
 function parseDatesParam(v) {
   if (typeof v !== "string" || !v.trim()) return null;
-  const days = v.split(",").map(s => s.trim()).filter(Boolean);
-  return days.length ? new Set(days) : null;
+  const days = new Set();
+  for (const tok of v.split(",").map(s => s.trim()).filter(Boolean)) {
+    const m = tok.match(/^(\d{4}-\d{2}-\d{2})\.\.(\d{4}-\d{2}-\d{2})$/);
+    if (!m) { days.add(tok); continue; }
+    const [lo, hi] = m[1] <= m[2] ? [m[1], m[2]] : [m[2], m[1]];
+    const d = new Date(lo + "T00:00:00Z");
+    if (isNaN(d)) { days.add(tok); continue; }
+    for (let s = lo; s <= hi && days.size < MAX_DATES_EXPANDED; ) {
+      days.add(s);
+      d.setUTCDate(d.getUTCDate() + 1);
+      s = d.toISOString().slice(0, 10);
+    }
+  }
+  return days.size ? days : null;
 }
 // The calendar's day labels are in Pacific time (matching every other
 // admin-facing display), so a timezone-aware entry is bucketed by its
@@ -1236,8 +1389,8 @@ function parseDatesParam(v) {
 // stored date, exactly like it does everywhere else in the admin views.
 function entryDateStr(v, tz) {
   if (hasTZInfo(v)) {
-    const parts = new Intl.DateTimeFormat("en-US", {
-      timeZone: tz || PACIFIC_TZ, year: "numeric", month: "2-digit", day: "2-digit",
+    const parts = cachedDTF("ymd", tz || PACIFIC_TZ, {
+      year: "numeric", month: "2-digit", day: "2-digit",
     }).formatToParts(new Date(v));
     const get = t => parts.find(p => p.type === t).value;
     return `${get("year")}-${get("month")}-${get("day")}`;
@@ -1273,6 +1426,321 @@ function boundsFromDates(datesSet) {
   hi.setUTCDate(hi.getUTCDate() + 2);
   return { lo, hi };
 }
+
+// ── Admin: "Apply timezone" — convert naive logs into real instants ──────────
+// Naive (legacy/imported) rows store a wall-clock time with no zone. This tool
+// reads that wall-clock time *as* a chosen IANA zone (default California) and
+// rewrites start/end as UTC ISO strings ("...Z"), which every existing display
+// path already handles via hasTZInfo(). The display/sort/date-matching helpers
+// above are NOT modified; rows that aren't converted keep behaving as before.
+//
+// Daylight saving is handled by the zone's own rules for each date:
+//  - normal times → the one correct offset (PST or PDT) for that date;
+//  - spring-forward gap (e.g. 2:30 AM that never happened) → moved forward
+//    an hour (2:30 → 3:30 PDT), the standard "compatible" rule;
+//  - fall-back overlap (1:xx AM happens twice) → choose the reading whose
+//    end − start matches the stored duration; if that can't decide, use the
+//    first occurrence and flag it.
+
+const _zoneFmt = {};
+const _offsetCache = new Map();
+function isValidZone(zone) {
+  try { new Intl.DateTimeFormat("en-US", { timeZone: zone }); return true; } catch { return false; }
+}
+// Offset (ms) of `zone` from UTC at instant `ms`. Offsets only change on
+// 15-minute boundaries in practice (some zones switch on :30), so cache per
+// (zone, 15-minute UTC slot).
+function zoneOffsetMs(ms, zone) {
+  const key = zone + "|" + Math.floor(ms / 900000);
+  let off = _offsetCache.get(key);
+  if (off !== undefined) return off;
+  const f = _zoneFmt[zone] || (_zoneFmt[zone] = new Intl.DateTimeFormat("en-US", {
+    timeZone: zone, hourCycle: "h23",
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit",
+  }));
+  const hourStart = Math.floor(ms / 900000) * 900000;
+  const p = {};
+  for (const x of f.formatToParts(new Date(hourStart))) p[x.type] = x.value;
+  off = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour % 24, +p.minute, +p.second) - hourStart;
+  if (_offsetCache.size > 200000) _offsetCache.clear();
+  _offsetCache.set(key, off);
+  return off;
+}
+// All UTC instants at which the wall clock in `zone` reads `wallMs`
+// (wallMs = the wall-clock fields encoded as if they were UTC).
+function wallToInstants(wallMs, zone) {
+  const DAY = 86400000;
+  const offs = new Set([zoneOffsetMs(wallMs - DAY, zone), zoneOffsetMs(wallMs, zone), zoneOffsetMs(wallMs + DAY, zone)]);
+  const hits = [...new Set([...offs].map(o => wallMs - o))]
+    .filter(u => zoneOffsetMs(u, zone) === wallMs - u)
+    .sort((a, b) => a - b);
+  if (hits.length) return { instants: hits, kind: hits.length > 1 ? "ambiguous" : "ok" };
+  // Nonexistent wall time (spring-forward gap): use the offset in effect
+  // before the transition, which lands one hour later on the new clock.
+  return { instants: [wallMs - zoneOffsetMs(wallMs - DAY, zone)], kind: "gap" };
+}
+// Parse a naive stored value "YYYY-MM-DDTHH:MM[:SS[.fff]]" → wallMs, or null.
+function parseNaiveWall(v) {
+  const m = String(v ?? "").trim().match(/^(\d{4})-(\d{2})-(\d{2})T(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?$/);
+  if (!m) return null;
+  const [y, mo, d, h, mi, s] = [m[1], m[2], m[3], m[4], m[5], m[6] || 0].map(Number);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || s > 59) return null;
+  const ms = Date.UTC(y, mo - 1, d, h, mi, s);
+  const chk = new Date(ms);
+  if (chk.getUTCDate() !== d || chk.getUTCMonth() !== mo - 1) return null; // e.g. Feb 30
+  return ms;
+}
+// Convert one naive row. Returns { startISO, endISO, flag } or { error }.
+// flag: null | "gap" | "overlap-resolved" | "overlap-guess"
+function convertNaiveRow(row, zone) {
+  const sw = parseNaiveWall(row.start), ew = parseNaiveWall(row.end);
+  if (sw === null || ew === null) return { error: "unreadable" };
+  const S = wallToInstants(sw, zone), E = wallToInstants(ew, zone);
+  const dur = Number(row.duration) || 0;
+  const pairs = [];
+  for (const s of S.instants) for (const e of E.instants) pairs.push({ s, e, miss: Math.abs((e - s) / 1000 - dur) });
+  pairs.sort((a, b) => a.miss - b.miss || a.s - b.s || a.e - b.e);
+  let best = pairs[0], flag = null;
+  if (S.kind === "ambiguous" || E.kind === "ambiguous") {
+    const decisive = pairs.length > 1 && best.miss < 60 && pairs[1].miss >= 60;
+    if (decisive) flag = "overlap-resolved";
+    else {
+      // Couldn't tell from duration → first occurrence of each.
+      best = { s: S.instants[0], e: E.instants[0] };
+      flag = "overlap-guess";
+    }
+  }
+  if (S.kind === "gap" || E.kind === "gap") flag = flag || "gap";
+  return { startISO: new Date(best.s).toISOString(), endISO: new Date(best.e).toISOString(), flag };
+}
+
+// Shared by preview + apply: pick the rows in scope, classify them, decide a
+// zone per (student, source) group and convert. Nothing is written here.
+async function planTzConversion(db, body) {
+  const { scope = "dates", dates = "", project = "", search = "" } = body || {};
+  const defaultTz = body?.defaultTz || PACIFIC_TZ;
+  const overrides = body?.overrides && typeof body.overrides === "object" ? body.overrides : {};
+  if (!isValidZone(defaultTz)) throw Object.assign(new Error(`Unknown timezone: ${defaultTz}`), { status: 400 });
+  for (const z of Object.values(overrides))
+    if (typeof z !== "string" || !isValidZone(z)) throw Object.assign(new Error(`Unknown timezone: ${z}`), { status: 400 });
+
+  const where = [], params = [];
+  let datesSet = null;
+  if (scope === "entry") { // one log, clicked in the feed
+    if (typeof body.id !== "string" || !body.id) throw Object.assign(new Error("No time log selected"), { status: 400 });
+    params.push(body.id); where.push(`e.id = $${params.length}`);
+  }
+  if (scope === "dates") {
+    datesSet = parseDatesParam(Array.isArray(dates) ? dates.join(",") : dates);
+    if (!datesSet) throw Object.assign(new Error("No dates selected"), { status: 400 });
+    if (![...datesSet].every(d => /^\d{4}-\d{2}-\d{2}$/.test(d)))
+      throw Object.assign(new Error("Invalid date"), { status: 400 });
+    const { lo, hi } = boundsFromDates(datesSet);
+    if (lo) { params.push(lo.toISOString()); where.push(`e.start >= $${params.length}`); }
+    if (hi) { params.push(hi.toISOString()); where.push(`e.start <= $${params.length}`); }
+  }
+  if (project) { params.push(project); where.push(`e.project_id = $${params.length}`); }
+  if (search)  { params.push(`%${String(search).toLowerCase()}%`); where.push(`(LOWER(u.name) LIKE $${params.length} OR LOWER(u.email) LIKE $${params.length})`); }
+
+  const { rows: raw } = await db.query(
+    `SELECT e.id, e.uid, e.start, e."end", e.duration, e.created, e.tz, u.name AS user_name, u.email AS user_email
+     FROM entries e LEFT JOIN users u ON u.id = e.uid
+     ${where.length ? `WHERE ${where.join(" AND ")}` : ""}`,
+    params
+  );
+  const rows = datesSet ? raw.filter(r => matchesDates(r.start, datesSet)) : raw;
+
+  // Imported rows were inserted in bulk, so many share the same ~10-minute
+  // `created` window; rows typed into the app are created one at a time.
+  const { rows: buckets } = await db.query(
+    "SELECT (created / 600000)::bigint AS b, COUNT(*)::int AS n FROM entries GROUP BY 1"
+  );
+  const bucketSize = new Map(buckets.map(b => [String(b.b), b.n]));
+  const sourceOf = r => ((bucketSize.get(String(Math.floor(Number(r.created) / 600000))) || 0) >= 50 ? "imported" : "app");
+
+  // Most-used browser-reported zone per student (from their newer logs).
+  const { rows: tzRows } = await db.query(
+    "SELECT uid, tz, COUNT(*)::int AS n FROM entries WHERE tz IS NOT NULL GROUP BY uid, tz"
+  );
+  const suggested = {};
+  for (const t of tzRows) if (!suggested[t.uid] || t.n > suggested[t.uid].n) suggested[t.uid] = t;
+
+  let alreadyAware = 0, unreadable = 0, mixed = 0;
+  const groups = new Map(), changes = [], flagged = [], unreadableSamples = [];
+  for (const r of rows) {
+    const sAware = hasTZInfo(r.start), eAware = hasTZInfo(r.end);
+    // A browser-reported zone (`tz`) also counts as having a timezone, even if
+    // the stored start/end strings carry no offset — never reinterpret those.
+    if (r.tz || (sAware && eAware)) { alreadyAware++; continue; }
+    if (sAware !== eAware) { mixed++; continue; }
+    const source = sourceOf(r);
+    const key = `${r.uid}|${source}`;
+    const zone = overrides[key] || defaultTz;
+    const c = convertNaiveRow(r, zone);
+    if (c.error) {
+      unreadable++;
+      if (unreadableSamples.length < 5) unreadableSamples.push(`${r.start} → ${r.end}`);
+      continue;
+    }
+    let g = groups.get(key);
+    if (!g) {
+      const sug = suggested[r.uid]?.tz || null;
+      g = {
+        key, uid: r.uid, source, tz: zone,
+        name: r.user_name || r.user_email || "Unknown", email: r.user_email || "",
+        suggestedTz: sug && sug !== zone ? sug : null,
+        count: 0, gap: 0, overlapResolved: 0, overlapGuess: 0, example: null,
+      };
+      groups.set(key, g);
+    }
+    g.count++;
+    if (c.flag === "gap") g.gap++;
+    if (c.flag === "overlap-resolved") g.overlapResolved++;
+    if (c.flag === "overlap-guess") g.overlapGuess++;
+    if (!g.example || r.start > g.example.naive) {
+      g.example = {
+        naive:  r.start,
+        before: `${fmtDateShort(r.start)} ${fmtTime(r.start)}`,
+        after:  `${fmtDateShort(c.startISO)} ${fmtTime(c.startISO)}`,
+      };
+    }
+    if (c.flag && flagged.length < 200) {
+      flagged.push({ name: g.name, source, tz: zone, start: r.start, end: r.end, startISO: c.startISO, endISO: c.endISO, flag: c.flag,
+        after: `${fmtDateShort(c.startISO)} ${fmtTime(c.startISO)}–${fmtTime(c.endISO)} PT` });
+    }
+    changes.push({ id: r.id, oldStart: r.start, oldEnd: r.end, start: c.startISO, end: c.endISO, tz: zone });
+  }
+
+  const groupList = [...groups.values()].sort((a, b) =>
+    (b.suggestedTz ? 1 : 0) - (a.suggestedTz ? 1 : 0) || a.name.localeCompare(b.name) || a.source.localeCompare(b.source));
+  return {
+    changes,
+    summary: {
+      inScope: rows.length, toConvert: changes.length, alreadyAware, unreadable, mixed, unreadableSamples,
+      gap: groupList.reduce((s, g) => s + g.gap, 0),
+      overlapResolved: groupList.reduce((s, g) => s + g.overlapResolved, 0),
+      overlapGuess: groupList.reduce((s, g) => s + g.overlapGuess, 0),
+      groups: groupList, flagged,
+    },
+  };
+}
+
+app.post("/api/admin/tz/preview", requireAdmin, async (req, res) => {
+  try {
+    const { summary } = await planTzConversion(pool, req.body);
+    res.json(summary);
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
+    console.error(err);
+    res.status(500).json({ error: "Database error" });
+  }
+});
+
+app.post("/api/admin/tz/apply", requireAdmin, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { changes, summary } = await planTzConversion(client, req.body);
+    const batchId = `tz_${Date.now()}`;
+    let updated = 0;
+    for (let i = 0; i < changes.length; i += 5000) {
+      const chunk = changes.slice(i, i + 5000);
+      // Only touch rows that are still exactly as previewed and have never
+      // been converted, so nothing can be converted twice.
+      const r = await client.query(
+        `UPDATE entries AS e
+         SET start = v.new_start, "end" = v.new_end,
+             start_naive = e.start, end_naive = e."end",
+             tz_assumed = v.zone, tz_batch = $6
+         FROM (SELECT unnest($1::text[]) AS id, unnest($2::text[]) AS old_start,
+                      unnest($3::text[]) AS new_start, unnest($4::text[]) AS new_end,
+                      unnest($5::text[]) AS zone) AS v
+         WHERE e.id = v.id AND e.start = v.old_start AND e.start_naive IS NULL
+           AND COALESCE(e.tz, '') = ''`,
+        [chunk.map(c => c.id), chunk.map(c => c.oldStart), chunk.map(c => c.start),
+         chunk.map(c => c.end), chunk.map(c => c.tz), batchId]
+      );
+      updated += r.rowCount;
+    }
+    await client.query("COMMIT");
+    res.json({ batchId, updated, planned: changes.length, unreadable: summary.unreadable });
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    if (err.status) return res.status(err.status).json({ error: err.message });
+    console.error(err);
+    res.status(500).json({ error: "Database error" });
+  } finally {
+    client.release();
+  }
+});
+
+app.get("/api/admin/tz/batches", requireAdmin, async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT tz_batch AS id, COUNT(*)::int AS count, array_agg(DISTINCT tz_assumed) AS zones
+       FROM entries WHERE tz_batch IS NOT NULL GROUP BY tz_batch ORDER BY tz_batch DESC`
+    );
+    res.json(rows.map(r => ({ ...r, appliedAt: Number(String(r.id).replace(/^tz_/, "")) || null })));
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Database error" });
+  }
+});
+
+app.post("/api/admin/tz/undo", requireAdmin, async (req, res) => {
+  const batchId = req.body?.batchId;
+  if (typeof batchId !== "string" || !/^tz_\d+$/.test(batchId))
+    return res.status(400).json({ error: "Invalid batch" });
+  try {
+    const r = await pool.query(
+      `UPDATE entries
+       SET start = start_naive, "end" = end_naive,
+           start_naive = NULL, end_naive = NULL, tz_assumed = NULL, tz_batch = NULL
+       WHERE tz_batch = $1 AND start_naive IS NOT NULL AND end_naive IS NOT NULL`,
+      [batchId]
+    );
+    res.json({ restored: r.rowCount });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Database error" });
+  }
+});
+
+// ── TEMPORARY: remove the timezone from one time log ─────────────────────────
+// Logs converted by "Apply timezone" get their original times back. Any other
+// log keeps the Pacific wall-clock time the admin page shows for it.
+// To retire: delete this route and the TEMPORARY blocks in admin.html.
+app.post("/api/admin/tz/remove", requireAdmin, async (req, res) => {
+  const id = req.body?.id;
+  if (typeof id !== "string" || !id) return res.status(400).json({ error: "No time log selected" });
+  const toNaive = v => hasTZInfo(v) ? new Date(displaySortKey(v)).toISOString().slice(0, 19) : v;
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows: [e] } = await client.query("SELECT * FROM entries WHERE id = $1 FOR UPDATE", [id]);
+    const fail = async (status, error) => { await client.query("ROLLBACK"); res.status(status).json({ error }); };
+    if (!e) return await fail(404, "Time log not found");
+    if (!e.tz && !hasTZInfo(e.start) && !hasTZInfo(e.end)) return await fail(409, "This log has no timezone to remove");
+    if ([e.start, e.end].some(v => hasTZInfo(v) && isNaN(new Date(v)))) return await fail(422, "This log has an unreadable time");
+
+    const converted = e.start_naive && e.end_naive;
+    await client.query(
+      `UPDATE entries SET start = $2, "end" = $3, tz = NULL,
+              start_naive = NULL, end_naive = NULL, tz_assumed = NULL, tz_batch = NULL
+       WHERE id = $1`,
+      [id, converted ? e.start_naive : toNaive(e.start), converted ? e.end_naive : toNaive(e.end)]
+    );
+    await client.query("COMMIT");
+    res.json({ ok: true });
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    console.error(err);
+    res.status(500).json({ error: "Database error" });
+  } finally {
+    client.release();
+  }
+});
 
 // ── Start ─────────────────────────────────────────────────────────────────────
 initDb().then(() => {

@@ -47,6 +47,14 @@
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
           Import
         </button>
+        <button class="import-btn" onclick="openTzModal()" title="Convert time logs without a timezone into a known timezone">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+          Apply timezone
+        </button>
+        <button class="import-btn delete-dates-btn" id="delete-dates-btn" style="display:none;color:#ef4444;border-color:rgba(239,68,68,.3);background:rgba(239,68,68,.08);" onclick="deleteSelectedDates()">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4h6v2"/></svg>
+          Delete selected dates
+        </button>
         <button class="import-btn" style="color:#ef4444;border-color:rgba(239,68,68,.3);background:rgba(239,68,68,.08);" onclick="deleteAllEntries()">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4h6v2"/></svg>
           Clear all
@@ -67,6 +75,14 @@
           <button class="mobile-drop-item" onclick="openImportModal();closeMobileMenu()">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
             Import
+          </button>
+          <button class="mobile-drop-item" onclick="openTzModal();closeMobileMenu()">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+            Apply timezone
+          </button>
+          <button class="mobile-drop-item mobile-drop-danger delete-dates-btn" style="display:none" onclick="deleteSelectedDates();closeMobileMenu()">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4h6v2"/></svg>
+            Delete selected dates
           </button>
           <button class="mobile-drop-item mobile-drop-danger" onclick="deleteAllEntries();closeMobileMenu()">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4h6v2"/></svg>
@@ -121,12 +137,63 @@
           <button class="cal-nav" onclick="calShiftMonth(1)">&#x203A;</button>
         </div>
         <div class="cal-grid" id="cal-grid"></div>
+        <div class="cal-hint" id="cal-hint">Click a start date, then an end date. Ctrl/⌘-click toggles single days.</div>
       </div>
     </div>
   </div>
 
   <div class="table-wrap">
     <div id="student-list"><div class="loading">Loading time logs...</div></div>
+  </div>
+</div>
+
+<!-- ── Apply-timezone Modal ── -->
+<div class="modal-backdrop hidden" id="tz-modal">
+  <div class="modal tz-modal">
+    <h2>Apply timezone</h2>
+    <p>Converts time logs that were saved <b>without</b> a timezone into real times in a timezone you choose. Logs that already have a timezone are never touched. Nothing changes until you click <b>Apply</b>, and every run can be undone below.</p>
+
+    <div class="tz-row">
+      <label class="tz-label">Which logs</label>
+      <div class="tz-scope">
+        <label><input type="radio" name="tz-scope" value="dates" onchange="tzSchedulePreview()"/> <span id="tz-scope-dates-label">Selected dates</span></label>
+        <label><input type="radio" name="tz-scope" value="all" onchange="tzSchedulePreview()"/> All dates</label>
+      </div>
+    </div>
+    <div class="tz-row">
+      <label class="tz-label" for="tz-default">Read times as</label>
+      <select id="tz-default" class="filter-select" onchange="tzSchedulePreview()"></select>
+    </div>
+    <div class="tz-filter-note" id="tz-filter-note"></div>
+
+    <div class="import-progress" id="tz-status"></div>
+    <div id="tz-preview"></div>
+
+    <div class="modal-actions">
+      <button class="modal-cancel" onclick="closeTzModal()">Close</button>
+      <button class="modal-import-btn" id="tz-apply-btn" disabled onclick="applyTz()">Apply</button>
+    </div>
+
+    <div class="tz-batches" id="tz-batches"></div>
+  </div>
+</div>
+
+<!-- ── Single time log timezone Modal ── -->
+<div class="modal-backdrop hidden" id="entry-tz-modal">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="entry-tz-title">
+    <h2 id="entry-tz-title">Time log timezone</h2>
+    <div class="tz-summary" id="entry-tz-info"></div>
+    <div class="tz-row" id="entry-tz-pick" style="margin-top:16px;">
+      <label class="tz-label" for="entry-tz-select">Read time as</label>
+      <select id="entry-tz-select" class="filter-select" onchange="previewEntryTz()"></select>
+    </div>
+    <div class="import-progress" id="entry-tz-status" role="status"></div>
+    <div class="modal-actions">
+      <button class="modal-cancel" onclick="closeEntryTz()">Close</button>
+      <!-- TEMPORARY: remove-timezone button -->
+      <button class="modal-cancel tz-undo" id="entry-tz-remove" onclick="removeEntryTz()">Remove timezone</button>
+      <button class="modal-import-btn" id="entry-tz-apply" onclick="applyEntryTz()">Apply timezone</button>
+    </div>
   </div>
 </div>
 
@@ -214,12 +281,72 @@ function renderCal() {
     const cls = ['cal-day',
       isSelected ? 'selected' : '',
       isToday && !isSelected ? 'today' : '',
-      isDisabled ? 'disabled' : ''
+      isDisabled ? 'disabled' : '',
+      dtStr === calRangeAnchor ? 'anchor' : ''
     ].filter(Boolean).join(' ');
-    const click = isDisabled ? '' : `onclick="calPickDay('${dtStr}')"`;
-    grid.innerHTML += `<div class="${cls}" ${click}>${d}</div>`;
+    const click = isDisabled ? '' : `onclick="calPickDay('${dtStr}', event)"`;
+    grid.innerHTML += `<div class="${cls}" data-date="${dtStr}" ${click}>${d}</div>`;
+  }
+  updateCalHint();
+}
+
+// ── Range selection ──────────────────────────────────────────────────────────
+// First click sets an anchor; hovering previews every day between the anchor
+// and the cursor; the second click selects that whole range. Works across
+// months — navigate with ‹ › after the first click and the anchor is kept.
+let calRangeAnchor = null; // "YYYY-MM-DD" or null
+
+function calIsSelectable(dtStr) {
+  const [y, m, d] = dtStr.split('-').map(Number);
+  const dt = new Date(y, m - 1, d);
+  return dt <= new Date() && dt >= new Date(CAL_MIN_YEAR, 0, 1);
+}
+
+function calDatesBetween(a, b) {
+  const [lo, hi] = a <= b ? [a, b] : [b, a];
+  const [y, m, d] = lo.split('-').map(Number);
+  const out = [];
+  for (let dt = new Date(y, m - 1, d); toDateStr(dt) <= hi; dt.setDate(dt.getDate() + 1)) {
+    const s = toDateStr(dt);
+    if (calIsSelectable(s)) out.push(s);
+  }
+  return out;
+}
+
+function calPreviewRange(hoverStr) {
+  const [lo, hi] = !calRangeAnchor || !hoverStr ? [null, null]
+    : calRangeAnchor <= hoverStr ? [calRangeAnchor, hoverStr] : [hoverStr, calRangeAnchor];
+  document.querySelectorAll('#cal-grid .cal-day[data-date]').forEach(el => {
+    const s = el.dataset.date;
+    el.classList.toggle('in-range', !!lo && s >= lo && s <= hi && !el.classList.contains('disabled'));
+  });
+}
+
+function updateCalHint() {
+  const hint = document.getElementById('cal-hint');
+  if (!hint) return;
+  if (calRangeAnchor) {
+    const [y, m, d] = calRangeAnchor.split('-').map(Number);
+    hint.textContent = `From ${MONTHS[m-1].slice(0,3)} ${d}, ${y} — now click the end date (Esc to cancel).`;
+  } else {
+    hint.textContent = 'Click a start date, then an end date. Ctrl/⌘-click toggles single days.';
   }
 }
+
+function calCancelRange() {
+  if (!calRangeAnchor) return;
+  calRangeAnchor = null;
+  renderCal();
+}
+
+document.getElementById('cal-grid').addEventListener('mouseover', e => {
+  const el = e.target.closest('.cal-day[data-date]');
+  if (el && calRangeAnchor) calPreviewRange(el.dataset.date);
+});
+document.getElementById('cal-grid').addEventListener('mouseleave', () => calPreviewRange(null));
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && calRangeAnchor) calCancelRange();
+});
 
 function toDateStr(dt) {
   return `${dt.getFullYear()}-${String(dt.getMonth()+1).padStart(2,'0')}-${String(dt.getDate()).padStart(2,'0')}`;
@@ -245,14 +372,32 @@ function calGoToday() {
   renderCal();
 }
 
-function calPickDay(dateStr) {
-  if (calSelectedDates.has(dateStr)) {
-    calSelectedDates.delete(dateStr);
-  } else {
-    calSelectedDates.add(dateStr);
+function calPickDay(dateStr, e) {
+  // Ctrl/⌘-click: toggle a single day in/out of the current selection.
+  if (e && (e.ctrlKey || e.metaKey)) {
+    calRangeAnchor = null;
+    if (calSelectedDates.has(dateStr)) calSelectedDates.delete(dateStr);
+    else calSelectedDates.add(dateStr);
+    updateCalLabel();
+    renderCal();
+    loadData();
+    return;
   }
+
+  // First click: remember the start of the range and wait for the second.
+  if (!calRangeAnchor) {
+    calRangeAnchor = dateStr;
+    renderCal();
+    calPreviewRange(dateStr);
+    return;
+  }
+
+  // Second click: select every day from the anchor to here (inclusive).
+  calSelectedDates = new Set(calDatesBetween(calRangeAnchor, dateStr));
+  calRangeAnchor = null;
   updateCalLabel();
-  renderCal(); // re-highlight without closing, so multiple days can be picked
+  renderCal();
+  closeCal();
   loadData();
 }
 
@@ -271,7 +416,12 @@ function updateCalLabel() {
     btn.classList.add('active');
     clear.style.display = '';
   } else {
-    label.textContent = `${n} dates selected`;
+    const sorted = [...calSelectedDates].sort();
+    const fmt = s => { const [y, m, d] = s.split('-').map(Number); return `${MONTHS[m-1].slice(0,3)} ${d}`; };
+    const contiguous = calDatesBetween(sorted[0], sorted[sorted.length - 1]).length === n;
+    label.textContent = contiguous
+      ? `${fmt(sorted[0])} – ${fmt(sorted[sorted.length - 1])}, ${sorted[sorted.length - 1].slice(0, 4)}`
+      : `${n} dates selected`;
     btn.classList.add('active');
     clear.style.display = '';
   }
@@ -280,6 +430,7 @@ function updateCalLabel() {
 function clearDate(e) {
   e.stopPropagation();
   calSelectedDates.clear();
+  calRangeAnchor = null;
   document.getElementById('cal-label').textContent = 'Pick date';
   document.getElementById('cal-btn').classList.remove('active');
   document.getElementById('cal-clear').style.display = 'none';
@@ -308,12 +459,15 @@ function toggleCal() {
 }
 
 function closeCal() {
+  calRangeAnchor = null; // an unfinished range is abandoned when the picker closes
   document.getElementById('cal-popup').classList.add('hidden');
   document.removeEventListener('click', calOutsideClick);
 }
 
 function calOutsideClick(e) {
-  if (!e.target.closest('#cal-wrap')) closeCal();
+  // composedPath() is captured at dispatch time, so it still includes
+  // #cal-wrap even if the clicked day was just removed by renderCal().
+  if (!e.composedPath().some(n => n.id === 'cal-wrap')) closeCal();
 }
 
 function onPeriodChange() {
@@ -327,6 +481,33 @@ function onPeriodChange() {
   loadData();
 }
 
+// Compress a set of "YYYY-MM-DD" days into "a..b" runs of consecutive days
+// (single days stay as-is). A multi-year highlight becomes one short token
+// instead of thousands of dates — sending them all overflowed the URL limit.
+function encodeDates(set) {
+  const sorted = [...set].sort();
+  const next = s => { const [y, m, d] = s.split('-').map(Number); return toDateStr(new Date(y, m - 1, d + 1)); };
+  const out = [];
+  for (let i = 0; i < sorted.length; ) {
+    let j = i;
+    while (j + 1 < sorted.length && sorted[j + 1] === next(sorted[j])) j++;
+    out.push(i === j ? sorted[i] : `${sorted[i]}..${sorted[j]}`);
+    i = j + 1;
+  }
+  return out.join(',');
+}
+
+// Only a 401 means the admin session is gone; anything else (server error,
+// request too large, …) should show an error, not sign the admin out.
+async function handleAdminFetchError(res, what) {
+  if (res.status === 401) { signOutAdmin(); return; }
+  let msg = `status ${res.status}`;
+  try { const d = await res.json(); if (d.error) msg = d.error; } catch {}
+  console.error(`Failed to load ${what}:`, msg);
+  const el = document.getElementById("last-updated");
+  if (el) el.textContent = `Couldn't load ${what} (${msg})`;
+}
+
 // ── Helper: build common query params (dates OR period) ────────────────────────
 function buildParams(extras = {}) {
   const base = {
@@ -335,7 +516,7 @@ function buildParams(extras = {}) {
   };
   if (calSelectedDates.size > 0) {
     base.period = 'day';
-    base.dates  = [...calSelectedDates].sort().join(',');
+    base.dates  = encodeDates(calSelectedDates);
   } else {
     base.period = document.getElementById('week-filter').value;
   }
@@ -424,7 +605,7 @@ async function loadStats() {
   const params = buildParams({ search: '' });
   try {
     const res = await fetch(`${API}/api/admin/stats?` + params);
-    if (!res.ok) { signOutAdmin(); return; }
+    if (!res.ok) { await handleAdminFetchError(res, "stats"); return; }
     const s = await res.json();
     document.getElementById("stat-students").textContent = s.totalStudents;
     document.getElementById("stat-week").textContent     = s.weekFormatted;
@@ -472,7 +653,7 @@ async function loadEntries() {
   const params = buildParams({ search, limit: ENTRY_PAGE_SIZE, offset: 0 });
   try {
     const res = await fetch(`${API}/api/admin/entries/feed?` + params);
-    if (!res.ok) { signOutAdmin(); return; }
+    if (!res.ok) { await handleAdminFetchError(res, "entries"); return; }
     const data = await res.json();
     lastEntries  = data.entries;
     entryHasMore = !!data.hasMore;
@@ -496,7 +677,7 @@ window.loadMoreEntries = async () => {
   const params = buildParams({ search, limit: ENTRY_PAGE_SIZE, offset: entryOffset });
   try {
     const res = await fetch(`${API}/api/admin/entries/feed?` + params);
-    if (!res.ok) { signOutAdmin(); return; }
+    if (!res.ok) { await handleAdminFetchError(res, "more entries"); return; }
     const data = await res.json();
     lastEntries  = lastEntries.concat(data.entries);
     entryHasMore = !!data.hasMore;
@@ -509,7 +690,357 @@ window.loadMoreEntries = async () => {
   }
 };
 
-function loadData() { loadStats(); loadEntries(); }
+function loadData() { syncDeleteDatesBtn(); loadStats(); loadEntries(); }
+
+// ── Apply timezone ───────────────────────────────────────────────────────────
+// Server does all the work (/api/admin/tz/*); this just collects choices,
+// shows the preview and calls apply / undo.
+const TZ_COMMON = ['America/Los_Angeles','America/Denver','America/Phoenix','America/Chicago',
+                   'America/New_York','America/Anchorage','Pacific/Honolulu'];
+let tzOverrides = {};      // "uid|source" → IANA zone
+let tzLastPreview = null;
+let tzPreviewTimer = null, tzPreviewSeq = 0;
+
+const escHtml = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+function tzZoneOptions(selected) {
+  let all = [];
+  try { all = Intl.supportedValuesOf('timeZone'); } catch { all = TZ_COMMON; }
+  const rest = all.filter(z => !TZ_COMMON.includes(z));
+  const opt = z => `<option value="${z}"${z === selected ? ' selected' : ''}>${z.replace(/_/g, ' ')}${z === 'America/Los_Angeles' ? ' (California)' : ''}</option>`;
+  const extra = selected && !all.includes(selected) ? opt(selected) : '';
+  return `${extra}<optgroup label="Common">${TZ_COMMON.map(opt).join('')}</optgroup><optgroup label="All">${rest.map(opt).join('')}</optgroup>`;
+}
+
+function tzRequestBody() {
+  return {
+    scope:     document.querySelector('input[name="tz-scope"]:checked')?.value || 'all',
+    dates:     encodeDates(calSelectedDates),
+    project:   document.getElementById('proj-filter').value,
+    search:    document.getElementById('search-input')?.value || '',
+    defaultTz: document.getElementById('tz-default').value,
+    overrides: tzOverrides,
+  };
+}
+
+window.openTzModal = () => {
+  tzOverrides = {};
+  tzLastPreview = null;
+  const hasDates = calSelectedDates.size > 0;
+  const datesRadio = document.querySelector('input[name="tz-scope"][value="dates"]');
+  datesRadio.disabled = !hasDates;
+  document.getElementById('tz-scope-dates-label').textContent =
+    hasDates ? `Selected dates (${document.getElementById('cal-label').textContent})` : 'Selected dates (pick some with “Pick date” first)';
+  document.querySelector(`input[name="tz-scope"][value="${hasDates ? 'dates' : 'all'}"]`).checked = true;
+  document.getElementById('tz-default').innerHTML = tzZoneOptions('America/Los_Angeles');
+
+  const proj = document.getElementById('proj-filter');
+  const search = document.getElementById('search-input')?.value || '';
+  const f = [proj.value ? `project “${proj.selectedOptions[0]?.textContent}”` : '', search ? `students matching “${search}”` : ''].filter(Boolean);
+  document.getElementById('tz-filter-note').textContent = f.length ? `Only logs for ${f.join(' and ')} (your current filters).` : '';
+
+  document.getElementById('tz-preview').innerHTML = '';
+  document.getElementById('tz-modal').classList.remove('hidden');
+  loadTzBatches();
+  runTzPreview();
+};
+window.closeTzModal = () => document.getElementById('tz-modal').classList.add('hidden');
+document.getElementById('tz-modal').addEventListener('click', e => {
+  if (e.target === document.getElementById('tz-modal')) closeTzModal();
+});
+
+window.tzSchedulePreview = () => {
+  clearTimeout(tzPreviewTimer);
+  tzPreviewTimer = setTimeout(runTzPreview, 300);
+};
+
+async function tzPost(path, body) {
+  const res = await fetch(`${API}/api/admin/tz/${path}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Server error (status ${res.status})`);
+  return data;
+}
+
+async function runTzPreview() {
+  const seq = ++tzPreviewSeq;
+  const status = document.getElementById('tz-status');
+  const btn = document.getElementById('tz-apply-btn');
+  btn.disabled = true;
+  status.className = 'import-progress';
+  status.textContent = 'Building preview…';
+  try {
+    const p = await tzPost('preview', tzRequestBody());
+    if (seq !== tzPreviewSeq) return; // a newer preview is on its way
+    tzLastPreview = p;
+    status.textContent = '';
+    renderTzPreview(p);
+    btn.disabled = p.toConvert === 0;
+    btn.textContent = p.toConvert ? `Apply to ${p.toConvert.toLocaleString()} logs` : 'Apply';
+  } catch (err) {
+    if (seq !== tzPreviewSeq) return;
+    status.className = 'import-progress err';
+    status.textContent = 'Preview failed: ' + err.message;
+    document.getElementById('tz-preview').innerHTML = '';
+  }
+}
+
+function renderTzPreview(p) {
+  const n = x => x.toLocaleString();
+  const def = document.getElementById('tz-default').value;
+  const sug = p.groups.filter(g => g.suggestedTz);
+  const summary = `
+    <div class="tz-summary">
+      <div><b>${n(p.toConvert)}</b> logs without a timezone will be converted</div>
+      <div>${n(p.alreadyAware)} already have a timezone — left alone</div>
+      ${p.unreadable ? `<div class="tz-warn">${n(p.unreadable)} have an unreadable time and will be skipped${p.unreadableSamples?.length ? ` (e.g. ${escHtml(p.unreadableSamples[0])})` : ''}</div>` : ''}
+      ${p.mixed ? `<div class="tz-warn">${n(p.mixed)} have a timezone on only one of start/end — skipped</div>` : ''}
+      ${p.gap || p.overlapResolved || p.overlapGuess ? `<div>Daylight saving: ${n(p.gap)} in the spring-forward gap (moved +1h), ${n(p.overlapResolved)} in the fall-back hour (decided by duration), ${n(p.overlapGuess)} in the fall-back hour that couldn't be decided (first occurrence used)</div>` : ''}
+    </div>`;
+
+  const sugBar = sug.length ? `
+    <div class="tz-sugbar">
+      ${sug.length} student group${sug.length === 1 ? '' : 's'} recorded newer logs in a different timezone than “${escHtml(def)}”.
+      <button class="tz-mini-btn" onclick="tzUseAllSuggestions()">Use their timezones for logs entered in the app</button>
+    </div>` : '';
+
+  const rows = p.groups.map(g => `
+    <tr class="${g.suggestedTz ? 'tz-has-sug' : ''}">
+      <td><div class="tz-name">${escHtml(g.name)}</div><div class="tz-email">${escHtml(g.email)}</div></td>
+      <td><span class="tz-src tz-src-${g.source}">${g.source === 'imported' ? 'Imported' : 'Entered in app'}</span></td>
+      <td class="mono">${n(g.count)}</td>
+      <td>
+        <select class="tz-sel" onchange="tzSetOverride('${escHtml(g.key)}', this.value)">${tzZoneOptions(g.tz)}</select>
+        ${g.suggestedTz ? `<div class="tz-sug">Newer logs: ${escHtml(g.suggestedTz)} <button class="tz-mini-btn" onclick="tzSetOverride('${escHtml(g.key)}','${escHtml(g.suggestedTz)}')">Use</button></div>` : ''}
+      </td>
+      <td class="mono tz-ex">${g.example ? `${escHtml(g.example.before)} → ${escHtml(g.example.after)}` : ''}</td>
+    </tr>`).join('');
+
+  const flagged = p.flagged.length ? `
+    <details class="tz-flagged">
+      <summary>${n(p.flagged.length)} daylight-saving edge case${p.flagged.length === 1 ? '' : 's'}${p.flagged.length >= 200 ? ' (first 200)' : ''}</summary>
+      <table class="tz-table">
+        <tr><th>Student</th><th>Stored</th><th>Becomes (admin view)</th><th></th></tr>
+        ${p.flagged.map(f => `<tr>
+          <td>${escHtml(f.name)}</td>
+          <td class="mono">${escHtml(f.start)} → ${escHtml(String(f.end).split('T')[1] || f.end)}</td>
+          <td class="mono">${escHtml(f.after)}</td>
+          <td>${f.flag === 'gap' ? 'time didn’t exist — moved +1h' : f.flag === 'overlap-resolved' ? 'fall-back hour — matched duration' : '<span class="tz-warn">fall-back hour — guessed first occurrence</span>'}</td>
+        </tr>`).join('')}
+      </table>
+    </details>` : '';
+
+  document.getElementById('tz-preview').innerHTML = p.groups.length ? `
+    ${summary}${sugBar}
+    <div class="tz-table-wrap">
+      <table class="tz-table">
+        <tr><th>Student</th><th>Source</th><th>Logs</th><th>Read as</th><th>Latest log in admin view</th></tr>
+        ${rows}
+      </table>
+    </div>
+    <div class="tz-foot">“Admin view” is Pacific time, as everywhere on this page — so California logs look the same before and after. Students will see their logs in their own local time.</div>
+    ${flagged}` : summary;
+}
+
+window.tzSetOverride = (key, zone) => { tzOverrides[key] = zone; tzSchedulePreview(); };
+window.tzUseAllSuggestions = () => {
+  for (const g of tzLastPreview?.groups || [])
+    if (g.suggestedTz && g.source === 'app') tzOverrides[g.key] = g.suggestedTz;
+  runTzPreview();
+};
+
+window.applyTz = async () => {
+  const p = tzLastPreview;
+  if (!p || !p.toConvert) return;
+  if (!confirm(`Convert ${p.toConvert.toLocaleString()} time logs to the timezones shown?\n\nThe original times are kept, so you can undo this run afterwards.`)) return;
+  const btn = document.getElementById('tz-apply-btn');
+  const status = document.getElementById('tz-status');
+  btn.disabled = true;
+  status.className = 'import-progress';
+  status.textContent = `Converting ${p.toConvert.toLocaleString()} logs… (this can take a minute for large selections)`;
+  try {
+    const r = await tzPost('apply', tzRequestBody());
+    status.className = 'import-progress ok';
+    status.textContent = `✓ Converted ${r.updated.toLocaleString()} logs.` +
+      (r.updated < r.planned ? ` ${(r.planned - r.updated).toLocaleString()} were skipped because they changed since the preview.` : '');
+    document.getElementById('tz-preview').innerHTML = '';
+    btn.textContent = 'Apply';
+    loadTzBatches();
+    loadData();
+  } catch (err) {
+    status.className = 'import-progress err';
+    status.textContent = 'Apply failed — nothing was changed: ' + err.message;
+    btn.disabled = false;
+  }
+};
+
+// ── Timezone of a single time log (click a row) ──────────────────────────────
+let entryTzLog = null, entryTzSeq = 0;
+
+function setEntryTzStatus(text, cls = '') {
+  const el = document.getElementById('entry-tz-status');
+  el.className = 'import-progress ' + cls;
+  el.textContent = text;
+}
+const entryTzBody = () => ({ scope: 'entry', id: entryTzLog.id, defaultTz: document.getElementById('entry-tz-select').value });
+
+window.openEntryTz = id => {
+  const e = lastEntries.find(x => x.id === id);
+  if (!e) return;
+  entryTzLog = e;
+  entryTzSeq++;
+  const tzText = !e.hasTimezone ? 'None' : e.tz ? escHtml(e.tz) : 'Saved as an exact time (zone name not recorded)';
+  document.getElementById('entry-tz-info').innerHTML = `
+    <div><b>${escHtml(e.studentName)}</b> — ${escHtml(e.desc || 'Untitled')}</div>
+    <div class="mono">${escHtml(e.dateShort)} · ${escHtml(e.startFormatted)}–${escHtml(e.endFormatted)}</div>
+    <div>Timezone: ${tzText}</div>`;
+  document.getElementById('entry-tz-pick').style.display   = e.hasTimezone ? 'none' : '';
+  document.getElementById('entry-tz-apply').style.display  = e.hasTimezone ? 'none' : '';
+  const removeBtn = document.getElementById('entry-tz-remove'); // TEMPORARY
+  removeBtn.style.display = e.hasTimezone ? '' : 'none';
+  removeBtn.disabled = false;
+  setEntryTzStatus(e.hasTimezone ? 'To use a different timezone, remove this one first.' : '');
+  document.getElementById('entry-tz-modal').classList.remove('hidden');
+  if (!e.hasTimezone) {
+    document.getElementById('entry-tz-select').innerHTML = tzZoneOptions('America/Los_Angeles');
+    previewEntryTz();
+  }
+};
+window.closeEntryTz = () => {
+  entryTzSeq++;
+  document.getElementById('entry-tz-modal').classList.add('hidden');
+};
+document.getElementById('entry-tz-modal').addEventListener('click', e => {
+  if (e.target === document.getElementById('entry-tz-modal')) closeEntryTz();
+});
+
+window.previewEntryTz = async () => {
+  const seq = ++entryTzSeq;
+  const btn = document.getElementById('entry-tz-apply');
+  btn.disabled = true;
+  setEntryTzStatus('Checking…');
+  try {
+    const p = await tzPost('preview', entryTzBody());
+    if (seq !== entryTzSeq) return;
+    if (!p.toConvert) { setEntryTzStatus('This log can’t be converted (its time is unreadable, or it changed).', 'err'); return; }
+    const ex = p.groups[0].example;
+    setEntryTzStatus(`Start on this page (Pacific): ${ex.before} → ${ex.after}`);
+    btn.disabled = false;
+  } catch (err) {
+    if (seq === entryTzSeq) setEntryTzStatus('Preview failed: ' + err.message, 'err');
+  }
+};
+
+// Reload the feed, then show the same log again with its new state.
+async function refreshEntryTz(id, message) {
+  const seq = entryTzSeq;
+  loadStats();
+  await loadEntries();
+  if (seq !== entryTzSeq) return; // closed or moved on meanwhile
+  closeEntryTz();
+  openEntryTz(id);
+  if (entryTzLog.hasTimezone) setEntryTzStatus(message, 'ok');
+}
+
+window.applyEntryTz = async () => {
+  const id = entryTzLog.id;
+  document.getElementById('entry-tz-apply').disabled = true;
+  setEntryTzStatus('Applying…');
+  try {
+    const r = await tzPost('apply', entryTzBody());
+    if (!r.updated) throw new Error('this log changed, reopen it and try again');
+    await refreshEntryTz(id, '✓ Timezone applied.');
+  } catch (err) {
+    setEntryTzStatus('Apply failed: ' + err.message, 'err');
+  }
+};
+
+// TEMPORARY: remove the timezone from the open log
+window.removeEntryTz = async () => {
+  const id = entryTzLog.id;
+  if (!confirm('Remove the timezone from this time log?\n\nIf it was converted with “Apply timezone”, its original time comes back. Otherwise it keeps the Pacific time shown here, and the recorded timezone is erased.')) return;
+  document.getElementById('entry-tz-remove').disabled = true;
+  setEntryTzStatus('Removing…');
+  try {
+    await tzPost('remove', { id });
+    await refreshEntryTz(id, '');
+  } catch (err) {
+    document.getElementById('entry-tz-remove').disabled = false;
+    setEntryTzStatus('Remove failed: ' + err.message, 'err');
+  }
+};
+
+async function loadTzBatches() {
+  const el = document.getElementById('tz-batches');
+  try {
+    const res = await fetch(`${API}/api/admin/tz/batches`);
+    if (!res.ok) throw new Error();
+    const list = await res.json();
+    el.innerHTML = list.length ? `
+      <div class="tz-batches-title">Past conversions</div>
+      ${list.map(b => `
+        <div class="tz-batch">
+          <span>${b.appliedAt ? new Date(b.appliedAt).toLocaleString() : escHtml(b.id)} — ${b.count.toLocaleString()} logs — ${escHtml((b.zones || []).join(', '))}</span>
+          <button class="tz-mini-btn tz-undo" onclick="undoTzBatch('${escHtml(b.id)}', ${b.count})">Undo</button>
+        </div>`).join('')}` : '';
+  } catch { el.innerHTML = ''; }
+}
+
+window.undoTzBatch = async (id, count) => {
+  if (!confirm(`Undo this conversion? ${count.toLocaleString()} logs go back to their original times without a timezone.\n\n(Logs a student has edited since are not touched.)`)) return;
+  const status = document.getElementById('tz-status');
+  try {
+    const r = await tzPost('undo', { batchId: id });
+    status.className = 'import-progress ok';
+    status.textContent = `✓ Restored ${r.restored.toLocaleString()} logs to their original times.`;
+    loadTzBatches();
+    loadData();
+    runTzPreview();
+  } catch (err) {
+    status.className = 'import-progress err';
+    status.textContent = 'Undo failed: ' + err.message;
+  }
+};
+
+// "Delete selected dates" only appears while at least one date is picked.
+function syncDeleteDatesBtn() {
+  const show = calSelectedDates.size > 0;
+  document.querySelectorAll('.delete-dates-btn').forEach(b => { b.style.display = show ? '' : 'none'; });
+}
+
+window.deleteSelectedDates = async () => {
+  if (calSelectedDates.size === 0) return;
+  const body = {
+    dates:   encodeDates(calSelectedDates),
+    project: document.getElementById('proj-filter').value,
+    search:  document.getElementById('search-input')?.value || '',
+  };
+  const post = async extra => {
+    const res = await fetch(`${API}/api/admin/entries/delete-dates`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...body, ...extra }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `Server error (status ${res.status})`);
+    return data;
+  };
+  try {
+    const { count } = await post({ dryRun: true });
+    const what = document.getElementById('cal-label').textContent;
+    if (count === 0) { alert(`No time logs found on ${what}.`); return; }
+    const filters = [
+      body.project ? `project "${document.getElementById('proj-filter').selectedOptions[0]?.textContent || body.project}"` : '',
+      body.search  ? `students matching "${body.search}"` : '',
+    ].filter(Boolean).join(' and ');
+    if (!confirm(`Delete ${count.toLocaleString()} time log${count === 1 ? '' : 's'} on ${what}${filters ? ` (only ${filters})` : ''}? This cannot be undone.`)) return;
+    const { deleted } = await post({});
+    alert(`Deleted ${deleted.toLocaleString()} time log${deleted === 1 ? '' : 's'}.`);
+    loadData();
+  } catch (err) {
+    alert('Failed to delete entries: ' + err.message);
+  }
+};
 
 let searchTimer;
 function debouncedLoad() {
@@ -545,7 +1076,8 @@ function renderEntryFeed(entries, totalEntries, opts = {}) {
   }
 
   const rows = entries.map(e => `
-    <div class="entry-row">
+    <div class="entry-row" style="cursor:pointer" role="button" tabindex="0" title="Click to change this log's timezone"
+         onclick="openEntryTz('${e.id}')" onkeydown="if(event.key==='Enter'){openEntryTz('${e.id}')}">
       <div class="avatar entry-avatar" style="background:${e.avatarColor}20;color:${e.avatarColor};">${e.initials}</div>
       <div class="entry-student-name">${e.studentName}</div>
       <div class="entry-dot" style="background:${e.projectColor||"#444"}"></div>
@@ -612,6 +1144,22 @@ dropZone.addEventListener("drop", e => {
   if (file) handleFileSelect(file);
 });
 
+// Parse a clock time like "5:30 PM", "05:30:15 pm", "17:30" or "17:30:00"
+// into "HH:MM:SS" (24h). Returns "" if the value isn't a recognisable time,
+// so callers can drop the row instead of storing garbage like "05:NaN:00".
+function parseClockTime(v) {
+  const m = String(v ?? "").trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?\s*([AaPp])\.?[Mm]?\.?$|^(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?$/);
+  if (!m) return "";
+  let h, mi, s, ap;
+  if (m[1] !== undefined) { h = +m[1]; mi = +m[2]; s = +(m[3] || 0); ap = m[4].toUpperCase(); }
+  else                    { h = +m[5]; mi = +m[6]; s = +(m[7] || 0); ap = null; }
+  if (ap === "P" && h !== 12) h += 12;
+  if (ap === "A" && h === 12) h = 0;
+  if (h > 23 || mi > 59 || s > 59) return "";
+  const p = n => String(n).padStart(2, "0");
+  return `${p(h)}:${p(mi)}:${p(s)}`;
+}
+
 window.handleFileSelect = file => {
   if (!file) return;
   const prog = document.getElementById("import-progress");
@@ -654,18 +1202,9 @@ window.handleFileSelect = file => {
             return h * 3600 + m * 60 + (s || 0);
           };
 
-          const to24h = str => {
-            str = (str || "").trim();
-            const ampm = str.slice(-2).toUpperCase();
-            const parts = str.slice(0, 8).trim().split(":").map(Number);
-            let h = parts[0], m = parts[1], s = parts[2] || 0;
-            if (ampm === "PM" && h !== 12) h += 12;
-            if (ampm === "AM" && h === 12) h = 0;
-            return `${String(h).padStart(2,"0")}:${String(m).padStart(2,"0")}:${String(s).padStart(2,"0")}`;
-          };
-
-          let startTime = to24h(c[iST]);
-          let endTime   = to24h(c[iET]);
+          let startTime = parseClockTime(c[iST]);
+          let endTime   = parseClockTime(c[iET]);
+          if (!startTime || !endTime) return null; // unparseable time — skip row
           const durSecs = Math.round((parseFloat(c[iDur]) || 0) * 3600);
 
           const startSecs = timeToSecs(startTime);
@@ -696,7 +1235,7 @@ window.handleFileSelect = file => {
             endTime:         endTime,
             durationDecimal: parseFloat(c[iDur]) || 0,
           };
-        }).filter(r => r.email && r.startDate);
+        }).filter(r => r && r.email && r.startDate);
 
         if (importRows.length === 0) {
           prog.className = "import-progress err";
@@ -787,7 +1326,7 @@ window.runImport = async () => {
           const s = totalSecs % 60;
           return `${String(h).padStart(2,"0")}:${String(m).padStart(2,"0")}:${String(s).padStart(2,"0")}`;
         }
-        return String(v || "00:00:00").slice(0, 8);
+        return parseClockTime(v);
       };
 
       const timeToSecs = t => {
@@ -797,6 +1336,7 @@ window.runImport = async () => {
 
       let startTime = toTimeStr(r["Start Time"]);
       let endTime   = toTimeStr(r["End Time"]);
+      if (!startTime || !endTime) return null; // unparseable time — skip row
       const durSecs = Math.round((parseFloat(r["Duration (decimal)"]) || 0) * 3600);
 
       const startSecs = timeToSecs(startTime);
@@ -827,7 +1367,7 @@ window.runImport = async () => {
         endTime:         endTime,
         durationDecimal: parseFloat(r["Duration (decimal)"]) || 0,
       };
-    }).filter(r => r.email && r.startDate && r.endDate);
+    }).filter(r => r && r.email && r.startDate && r.endDate);
 
 try {
     const BATCH_SIZE = 2000; // keeps each request well under any reasonable body-size limit
@@ -835,6 +1375,7 @@ try {
     for (let i = 0; i < payload.length; i += BATCH_SIZE) batches.push(payload.slice(i, i + BATCH_SIZE));
 
     let totalInserted = 0, totalSkipped = 0;
+    const skipTotals = {}, badSamples = [];
     const affectedEmails = new Set();
 
     for (let b = 0; b < batches.length; b++) {
@@ -859,11 +1400,17 @@ try {
 
       totalInserted += data.inserted || 0;
       totalSkipped  += data.skipped  || 0;
+      for (const [k, n] of Object.entries(data.skipReasons || {})) skipTotals[k] = (skipTotals[k] || 0) + n;
+      if (data.badTimeSamples) badSamples.push(...data.badTimeSamples);
       batches[b].forEach(r => affectedEmails.add(r.email));
     }
 
-    prog.className = "import-progress ok";
-    prog.textContent = `✓ Imported ${totalInserted.toLocaleString()} entries for ${affectedEmails.size.toLocaleString()} students. ${totalSkipped > 0 ? `(${totalSkipped.toLocaleString()} duplicates skipped)` : ""}`;
+    const labels = { duplicate: "already in database", badTime: "unreadable time", missingFields: "missing email/date", noUser: "user error" };
+    const breakdown = Object.entries(skipTotals).filter(([, n]) => n > 0)
+      .map(([k, n]) => `${n.toLocaleString()} ${labels[k] || k}`).join(", ");
+    const sample = badSamples.length ? ` — e.g. "${badSamples[0]}"` : "";
+    prog.className = totalInserted === 0 && totalSkipped > 0 ? "import-progress err" : "import-progress ok";
+    prog.textContent = `✓ Imported ${totalInserted.toLocaleString()} entries for ${affectedEmails.size.toLocaleString()} students. ${totalSkipped > 0 ? `(${totalSkipped.toLocaleString()} skipped: ${breakdown || "unknown reason"}${sample})` : ""}`;
     loadData();
   } catch(err) {
     prog.className = "import-progress err";
