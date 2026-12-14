@@ -9,7 +9,11 @@
 }
 body{background:var(--bg0);color:var(--t0);font-family:'Plus Jakarta Sans',system-ui,sans-serif;min-height:100vh;}
 .mono{font-family:'Geist Mono',monospace;font-variant-numeric:tabular-nums;}
-::-webkit-scrollbar{width:4px;} ::-webkit-scrollbar-thumb{background:var(--bg4);border-radius:2px;}
+/* Chrome/Edge: match Firefox's default dark scroll bar (Firefox ignores these) */
+::-webkit-scrollbar{width:16px;height:16px;background:#171717;} ::-webkit-scrollbar-corner{background:#171717;}
+::-webkit-scrollbar-track:vertical{margin:17px 0;} ::-webkit-scrollbar-track:horizontal{margin:0 17px;}
+::-webkit-scrollbar-thumb{background:#959595;background-clip:padding-box;border:0 solid transparent;}
+::-webkit-scrollbar-thumb:vertical{border-width:0 3px 0 4px;} ::-webkit-scrollbar-thumb:horizontal{border-width:4px 0 3px;}
 
 /* ── Login ── */
 #login-screen{display:flex;align-items:center;justify-content:center;min-height:100vh;}
@@ -42,6 +46,7 @@ header h1{font-size:14px;font-weight:600;letter-spacing:-.01em;}
 
 /* ── Stats bar ── */
 .stats-bar{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;padding:24px 28px 0;}
+.stats-bar.single{grid-template-columns:minmax(240px,max-content);}
 .stat-card{background:var(--bg2);border:1px solid var(--border);border-radius:12px;padding:18px 20px;}
 .stat-label{font-size:10px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--t2);margin-bottom:10px;}
 .stat-val{font-size:26px;font-weight:400;color:var(--t0);margin-bottom:4px;}
@@ -115,6 +120,7 @@ header h1{font-size:14px;font-weight:600;letter-spacing:-.01em;}
 @media(max-width:600px){
   .login-card{width:calc(100vw - 32px);padding:28px 24px;}
   .stats-bar{grid-template-columns:repeat(2,1fr);gap:10px;padding:12px 12px 0;}
+  .stats-bar.single{grid-template-columns:1fr;}
   .stat-card{padding:14px 14px;}
   .stat-val{font-size:20px;}
   .controls{padding:10px 12px;gap:8px;}

@@ -10,6 +10,8 @@ const crypto      = require("crypto");
 const fs          = require("fs");
 const bcrypt      = require("bcrypt");
 const { Pool }    = require("pg");
+// Weekly email backup is disabled for now; to re-enable, uncomment this and the createWeeklyBackup call in initDb() below.
+// const { createWeeklyBackup } = require("./backup");
 
 // ── Config ────────────────────────────────────────────────────────────────────
 const PORT        = process.env.PORT || 3000;
@@ -69,6 +71,11 @@ const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: { rejectUnauthorized: false }, // required for Render managed Postgres
 });
+
+// Postgres sometimes drops idle connections (restarts, network blips). Without
+// a listener that "error" event crashes the whole process; the pool already
+// discards the dead client and opens a new one on the next query.
+pool.on("error", err => console.error("Idle Postgres client error:", err.message));
 
 // ── Initialize schema ─────────────────────────────────────────────────────────
 async function initDb() {
@@ -207,6 +214,7 @@ app.use(session({
   secret: SESSION_SECRET,
   resave: false,
   saveUninitialized: false,
+  rolling: true, // renew the 7 days on every request, so only idle users expire
   cookie: { maxAge: 7 * 24 * 60 * 60 * 1000 },
 }));
 app.use(express.json({ limit: "50mb" }));
@@ -615,23 +623,33 @@ app.get("/api/entries", requireAuth, async (req, res) => {
 
 // ── Entries: create ───────────────────────────────────────────────────────────
 app.post("/api/entries", requireAuth, async (req, res) => {
-  const { desc, projectId, tags, start, end, duration, tz } = req.body;
+  const { id: clientId, uid, desc, projectId, tags, start, end, duration, tz } = req.body;
+  // The page was opened by a different account than the one now signed in
+  // (e.g. switched in another tab) — don't save the entry to the wrong person.
+  if (uid !== undefined && uid !== req.user.id)
+    return res.status(401).json({ error: "Signed in as a different user" });
   if (!start || !end || duration == null)
     return res.status(400).json({ error: "Missing fields" });
+  if (clientId !== undefined && !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(String(clientId)))
+    return res.status(400).json({ error: "Invalid id" });
 
   // Only accept plausible IANA zone strings (e.g. "America/Denver", "UTC");
   // anything else is dropped rather than stored.
   const clientTz = typeof tz === "string" && /^[A-Za-z0-9_+\-\/]{1,64}$/.test(tz) ? tz : null;
 
   try {
-    const id = newId();
+    // The browser picks the id and reuses it when retrying, so a save whose
+    // response got lost can be resent without creating a duplicate.
+    const id = clientId || newId();
     await pool.query(
       `INSERT INTO entries (id, uid, "desc", project_id, tags, start, "end", duration, created, tz)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+       ON CONFLICT (id) DO NOTHING`,
       [id, req.user.id, desc || "Untitled", projectId || null,
        JSON.stringify(tags || []), start, end, duration, Date.now(), clientTz]
     );
-    const { rows } = await pool.query("SELECT * FROM entries WHERE id = $1", [id]);
+    const { rows } = await pool.query("SELECT * FROM entries WHERE id = $1 AND uid = $2", [id, req.user.id]);
+    if (!rows[0]) return res.status(409).json({ error: "Entry id already in use" });
     res.status(201).json(parseEntry(rows[0]));
   } catch (err) {
     console.error(err);
@@ -690,72 +708,6 @@ app.delete("/api/entries/:id", requireAuth, async (req, res) => {
     if (rows[0].uid !== req.user.id) return res.status(403).json({ error: "Forbidden" });
     await pool.query("DELETE FROM entries WHERE id = $1 AND uid = $2", [req.params.id, req.user.id]);
     res.json({ ok: true });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: "Database error" });
-  }
-});
-
-// ── Admin: aggregated stats ───────────────────────────────────────────────────
-app.get("/api/admin/stats", requireAdmin, async (req, res) => {
-  try {
-    const { period = "week", date = "", dates = "" } = req.query;
-    const datesSet = parseDatesParam(dates);
-    const ps = periodStart(period, date);
-    const pe = periodEnd(period, date);
-
-    let weekSecs, totalEntries, weekStudents;
-
-    if (datesSet) {
-      const { lo, hi } = boundsFromDates(datesSet);
-      const { rows } = await pool.query(
-        "SELECT start, duration, uid FROM entries WHERE start >= $1 AND start <= $2",
-        [lo.toISOString(), hi.toISOString()]
-      );
-      const matched = rows.filter(r => matchesDates(r.start, datesSet));
-      weekSecs     = matched.reduce((s, r) => s + r.duration, 0);
-      totalEntries = matched.length;
-      weekStudents = new Set(matched.map(r => r.uid)).size;
-    } else {
-      let r1, r2, r4;
-
-      const buildRange = (col) => {
-        if (ps && pe) return { where: `AND ${col} >= $1 AND ${col} <= $2`, params: [ps.toISOString(), pe.toISOString()] };
-        if (ps)       return { where: `AND ${col} >= $1`, params: [ps.toISOString()] };
-        return         { where: "", params: [] };
-      };
-
-      const range = buildRange("start");
-
-      ({ rows: r1 } = await pool.query(
-        `SELECT COALESCE(SUM(duration),0)::int AS weeksecs FROM entries WHERE true ${range.where}`,
-        range.params
-      ));
-      ({ rows: r2 } = await pool.query(
-        `SELECT COUNT(*)::int AS totalentries FROM entries WHERE true ${range.where}`,
-        range.params
-      ));
-      ({ rows: r4 } = await pool.query(
-        `SELECT COUNT(DISTINCT uid)::int AS weekstudents FROM entries WHERE true ${range.where}`,
-        range.params
-      ));
-
-      weekSecs     = r1[0].weeksecs;
-      totalEntries = r2[0].totalentries;
-      weekStudents = r4[0].weekstudents;
-    }
-
-    const totalStudents = weekStudents; // now scoped to the selected period, not all-time
-    const avgSecs        = weekStudents > 0 ? Math.round(weekSecs / weekStudents) : 0;
-
-    res.json({
-      totalStudents,
-      weekSeconds:      weekSecs,
-      weekFormatted:    fmtSec(weekSecs),
-      totalEntries,
-      avgWeekSeconds:   avgSecs,
-      avgWeekFormatted: fmtShort(avgSecs),
-    });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Database error" });
@@ -1040,6 +992,8 @@ app.get("/api/admin/entries/feed", requireAdmin, async (req, res) => {
     res.json({
       entries: feed,
       totalEntries,
+      // Every matching log, not just this page
+      totalFormatted: fmtShort(allEntries.reduce((sum, e) => sum + (Number(e.duration) || 0), 0)),
       offset: offsetNum,
       limit: limitNum,
       hasMore: offsetNum + feed.length < totalEntries,
@@ -1064,6 +1018,44 @@ app.get("/api/admin/entries", requireAdmin, async (req, res) => {
     res.status(500).json({ error: "Database error" });
   }
 });
+
+// CSV used by both the admin export and the weekly email backup.
+function entriesToCsv(entries) {
+  const toDate = iso => {
+    if (isNaN(new Date(iso))) return String(iso); // unreadable: keep the raw value, don't fail the file
+    if (hasTZInfo(iso)) {
+      const parts = cachedDTF("ymd", PACIFIC_TZ, {
+        year: "numeric", month: "2-digit", day: "2-digit",
+      }).formatToParts(new Date(iso));
+      const get = t => parts.find(p => p.type === t).value;
+      return `${get("month")}/${get("day")}/${get("year")}`;
+    }
+    const d = new Date(iso);
+    return `${String(d.getMonth()+1).padStart(2,"0")}/${String(d.getDate()).padStart(2,"0")}/${d.getFullYear()}`;
+  };
+  const toTime = iso => hasTZInfo(iso)
+    ? fmtWith(cachedDTF("time", PACIFIC_TZ, {hour12:true,hour:"numeric",minute:"2-digit"}), iso)
+    : new Date(iso).toLocaleTimeString("en-US",{hour12:true,hour:"numeric",minute:"2-digit"});
+  const toDuration = secs => { const h=Math.floor(secs/3600),m=Math.floor((secs%3600)/60),s=secs%60; return `${h}:${String(m).padStart(2,"0")}:${String(s).padStart(2,"0")}`; };
+  const escape     = v => `"${String(v??"").replace(/"/g,'""')}"`;
+
+  const headers = ["Project","Client","Description","Task","User","Group","Email","Tags","Billable","Start Date","Start Time","End Date","End Time","Duration (h)","Duration (decimal)","Date of creation"];
+  const csvRows = entries.map(e => {
+    const proj = e.projectId ? PROJECTS[e.projectId]?.name || "" : "";
+    const dur  = e.duration || 0;
+    return [
+      escape(proj), escape(""), escape(e.desc), escape(""),
+      escape(e.userName||""), escape(""), escape(e.userEmail||""),
+      escape((e.tags||[]).join(", ")), escape("No"),
+      escape(toDate(e.start)), escape(toTime(e.start)),
+      escape(toDate(e.end)),   escape(toTime(e.end)),
+      escape(toDuration(dur)), escape((dur/3600).toFixed(2)),
+      escape(toDate(e.start)),
+    ].join(",");
+  });
+
+  return [headers.map(h=>`"${h}"`).join(","), ...csvRows].join("\n");
+}
 
 // ── Admin: export CSV ─────────────────────────────────────────────────────────
 app.get("/api/admin/export", requireAdmin, async (req, res) => {
@@ -1095,39 +1087,7 @@ app.get("/api/admin/export", requireAdmin, async (req, res) => {
     if (project) entries = entries.filter(e => e.projectId === project);
     entries.sort(byDisplayTimeDesc());
 
-    const toDate = iso => {
-      if (hasTZInfo(iso)) {
-        const parts = cachedDTF("ymd", PACIFIC_TZ, {
-          year: "numeric", month: "2-digit", day: "2-digit",
-        }).formatToParts(new Date(iso));
-        const get = t => parts.find(p => p.type === t).value;
-        return `${get("month")}/${get("day")}/${get("year")}`;
-      }
-      const d = new Date(iso);
-      return `${String(d.getMonth()+1).padStart(2,"0")}/${String(d.getDate()).padStart(2,"0")}/${d.getFullYear()}`;
-    };
-    const toTime = iso => hasTZInfo(iso)
-      ? fmtWith(cachedDTF("time", PACIFIC_TZ, {hour12:true,hour:"numeric",minute:"2-digit"}), iso)
-      : new Date(iso).toLocaleTimeString("en-US",{hour12:true,hour:"numeric",minute:"2-digit"});
-    const toDuration = secs => { const h=Math.floor(secs/3600),m=Math.floor((secs%3600)/60),s=secs%60; return `${h}:${String(m).padStart(2,"0")}:${String(s).padStart(2,"0")}`; };
-    const escape     = v => `"${String(v??"").replace(/"/g,'""')}"`;
-
-    const headers = ["Project","Client","Description","Task","User","Group","Email","Tags","Billable","Start Date","Start Time","End Date","End Time","Duration (h)","Duration (decimal)","Date of creation"];
-    const csvRows = entries.map(e => {
-      const proj = e.projectId ? PROJECTS[e.projectId]?.name || "" : "";
-      const dur  = e.duration || 0;
-      return [
-        escape(proj), escape(""), escape(e.desc), escape(""),
-        escape(e.userName||""), escape(""), escape(e.userEmail||""),
-        escape((e.tags||[]).join(", ")), escape("No"),
-        escape(toDate(e.start)), escape(toTime(e.start)),
-        escape(toDate(e.end)),   escape(toTime(e.end)),
-        escape(toDuration(dur)), escape((dur/3600).toFixed(2)),
-        escape(toDate(e.start)),
-      ].join(",");
-    });
-
-    const csv = [headers.map(h=>`"${h}"`).join(","), ...csvRows].join("\n");
+    const csv = entriesToCsv(entries);
     res.setHeader("Content-Type", "text/csv");
     res.setHeader("Content-Disposition", `attachment; filename="Tempo_Export_${new Date().toISOString().slice(0,10)}.csv"`);
     res.send(csv);
@@ -1713,6 +1673,10 @@ initDb().then(() => {
     console.log(`\n✅ Tempo server running at ${BASE_URL}`);
     console.log(`   Student tracker: ${BASE_URL}/`);
     console.log(`   Admin panel:     ${BASE_URL}/admin.html\n`);
+    // createWeeklyBackup({
+    //   pool, entriesToCsv, parseRow: parseEntry, wallTime: v => (hasTZInfo(v) && isNaN(new Date(v)) ? 0 : displaySortKey(v, PACIFIC_TZ)),
+    //   zoneOffsetMs, wallToInstants, zone: PACIFIC_TZ,
+    // }).start();
   });
 }).catch(err => {
   console.error("❌ Failed to initialize database:", err);

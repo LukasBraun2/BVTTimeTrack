@@ -79,3 +79,21 @@ Default password: `admin123` — change it in `data/config.json` after first run
 ## Data
 
 All data lives in `data/tempo.json`. Back it up regularly!
+
+---
+
+## Weekly email backup
+
+Every Sunday at 11:59:59 PM Pacific the server emails a CSV of all time logs that started in the week since the previous Sunday at 11:59:59 PM. Logs saved late (after their own week's email) come in a second file. If the server was down, the missed email is sent when it starts again.
+
+It is off until these environment variables are set:
+
+| Variable | Value |
+|---|---|
+| `BACKUP_EMAIL_TO` | Who receives it (separate several with commas) |
+| `BACKUP_EMAIL_FROM` | A sender address verified in Brevo |
+| `BREVO_API_KEY` | A Brevo **API key** (not an SMTP key) |
+
+This sends over HTTPS, so it works on hosts that block mail ports, such as free Render services.
+
+To use SMTP instead, leave out `BREVO_API_KEY` and set `SMTP_USER` and `SMTP_PASS` (for Gmail, an [app password](https://myaccount.google.com/apppasswords)). For other providers also set `SMTP_HOST` and `SMTP_PORT`.
